@@ -1,0 +1,4 @@
+# 仅本地 .pth -> .onnx 转换需要，软件运行时不需要 torch
+torch>=2.2
+onnx>=1.16
+einops>=0.8

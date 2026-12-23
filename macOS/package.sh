@@ -1,0 +1,18 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+d="$(cd "$1" && pwd)"
+out="$PWD/dist"
+mkdir -p "$out"
+name="VERO-1.0-Mac-Apple-Silicon.dmg"
+cmp "$d/weights/codeformer.onnx" "$d/release/VERO.app/Contents/Resources/Models/codeformer.onnx"
+cmp "$d/runtime/CodeFormer.txt" "$d/release/VERO.app/Contents/Resources/Licenses/CodeFormer.txt"
+codesign --verify --strict --deep "$d/release/VERO.app"
+swiftc -module-cache-path "$d/swift" macOS/Tools/Disk.swift -o "$d/disk"
+"$d/disk" "$d"
+"$d/venv/bin/dmgbuild" -s macOS/Tools/disk.py -D root="$d" "VERO 1.0 for Mac" "$d/$name"
+hdiutil verify "$d/$name"
+cp -X "$d/$name" "$out/"
+cd "$out"
+shasum -a 256 "$name" > "$name.sha256"
+shasum -c "$name.sha256"

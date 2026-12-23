@@ -1,0 +1,38 @@
+VERO 1.0 for Mac
+Copyright © 2026 吟年. Based on VERO, commit 38b8ded8570f65f68db21f5eee4aa6fbe85c2ae8.
+https://github.com/liran6666667-lang/VERO
+
+The following components retain their separate licenses, included here.
+• Real-ESRGAN x4plus, x2plus, anime 6B and general x4v3 (Xintao Wang)
+  https://github.com/xinntao/Real-ESRGAN
+• DRUNet color (Kai Zhang)
+  https://github.com/cszn/KAIR
+• SCUNet real PSNR (Kai Zhang and contributors)
+  https://github.com/cszn/SCUNet
+• BasicSR, RRDBNet architecture (Apache License 2.0, same text as SCUNet.txt)
+  https://github.com/XPixelGroup/BasicSR
+These networks were adapted from VERO's conversion scripts to fixed-shape
+Core ML programs. SCUNet uses an equivalent precomputed attention mask.
+• ONNX Runtime 1.22.0, Microsoft
+  https://github.com/microsoft/onnxruntime
+• libwebp 1.6.0, WebM Project
+  https://chromium.googlesource.com/webm/libwebp
+
+• CodeFormer ONNX (人像修复 Pro) — Copyright 2022 S-Lab
+  Non-commercial use and redistribution under S-Lab License 1.0.
+  See CodeFormer.txt for the complete terms and disclaimer.
+  https://github.com/sczhou/CodeFormer
+  ONNX export: https://huggingface.co/bluefoxcreation/Codeformer-ONNX/tree/9cc4651c963e9366ecbed61b89e73d4bb2816eb1
+  SHA256 91e7e881c5001fea4a535e8f96eaeaa672d30c963a678a3e27f0429a6620f57a
+GFPGAN and SCRFD weights are not included. Imported weights remain subject
+to their respective terms.
+
+VERO 1.0 uses the original Qt interface and these dynamically linked components.
+• Qt, PySide6 Essentials and Shiboken 6.8.3, The Qt Company Ltd and contributors.
+  LGPL 3.0. Source packages and rebuild instructions for the libraries are available at
+  https://download.qt.io/archive/qt/6.8/6.8.3/submodules/
+  https://download.qt.io/official_releases/QtForPython/pyside6/
+  Libraries are under Contents/Frameworks and can be replaced and the app re-signed.
+• CPython 3.12, PSF license
+• Pillow and pillow-heif, see Pillow.txt, Pillow-HEIF.txt and HEIF-dependencies.txt.
+• PyInstaller, see PyInstaller.txt including the bootloader exception.
