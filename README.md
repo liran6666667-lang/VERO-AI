@@ -1,11 +1,9 @@
 # VERO AI 1.0
 
 VERO AI 是一款本地 AI 图片修复与视频画质增强软件。图片、视频、模型权重和任务结果
-都在本机处理，不调用云端 API，不上传素材。界面采用 PySide6，统一使用黑白灰、
-浅色/深色主题、圆角和能量条交互。
+都在本机处理，不调用云端 API，不上传素材。  
 
-公司：吟年  
-版本：1.0
+开发者：吟年   版本：1.0
 
 ## 功能
 
@@ -47,61 +45,10 @@ VERO Pro（底层 RIFE v4.6）作为 Windows 默认补帧模型。来源、版�
 
 要求 Windows 10/11 x64。发行安装包无需用户预装 Python 或 FFmpeg。
 
-从源码运行：
-
-1. 双击 `setup.bat` 创建 `.venv` 并安装依赖。
-2. 按 [MODELS.md](MODELS.md) 准备 `models/` 与 `runtime/video/windows/`。
-3. 双击 `run.bat`，或运行：
-
-```powershell
-.\.venv\Scripts\python.exe -m app.main
-```
 
 视频模块首次处理时按当前硬件选择 Vulkan 或 DirectML。若所选 GPU 引擎不可用，程序
 会回退到 CPU，并在处理结果或导出信息中明确报告实际后端，不把 CPU 推理标成 GPU。
 
-## 测试
-
-```powershell
-.\.venv\Scripts\python.exe tests\test_engine.py
-.\.venv\Scripts\python.exe tests\test_video_core.py
-$env:QT_QPA_PLATFORM = "offscreen"
-.\.venv\Scripts\python.exe tests\smoke_ui.py
-.\.venv\Scripts\python.exe tests\smoke_video_ui.py
-```
-
-视频核心测试会真实运行 RIFE、Real-CUGAN 与 General x4v3，并检查帧数、分辨率、
-音轨、缓存隔离、2 秒预览和完整结果导出。硬件实测范围见
-[docs/VIDEO_TEST_REPORT.md](docs/VIDEO_TEST_REPORT.md)。
-
-## 构建 Windows 安装包
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
-.\.venv\Scripts\pyinstaller.exe --clean --noconfirm VERO.spec
-makensis build\installer.nsi
-```
-
-输出为 `out\VERO_AI_1.0_Setup_x64.exe`。安装器会为当前用户在桌面和开始菜单创建
-`VERO AI` 快捷方式，并将发布者写入“吟年”、版本写入 `1.0.0`。
-
-`VERO.spec` 包含图片 ONNX 模型、`runtime/video/windows/`
-下的 ncnn 引擎、权重与 FFmpeg。安装包未伪造代码签名；正式分发如需数字签名，
-必须使用受信任 CA 签发且归发布者持有的证书。
-
-## 目录结构
-
-- `app/ui.py`：原修图界面、四段导航和主窗口
-- `app/video_ui.py`：补帧/超分参数、播放器与同步对比
-- `app/video_catalog.py`：视频模型目录与运行环境检查
-- `app/video_media.py`：FFmpeg 抽帧、尺寸计算、编码和音轨封装
-- `app/video_engines.py`：RIFE、Real-CUGAN、Real-ESRGAN 与 ONNX/Core ML 推理
-- `app/video_worker.py`：预览、整段处理、导出和取消
-- `app/video_session.py`：原始视频与完整结果的共享会话
-- `app/video_cache.py`：租约保护和可清理缓存统计
-- `app/engine.py`、`app/face_engine.py`：原静态图片模型
-- `tests/`：模型、视频核心、修图回归与界面测试
-- `build/installer.nsi`：NSIS 安装器
 
 ## macOS
 
