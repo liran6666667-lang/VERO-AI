@@ -5,3 +5,4 @@
 *.ico binary
 *.onnx binary
 *.pth binary
+*.sh text eol=lf

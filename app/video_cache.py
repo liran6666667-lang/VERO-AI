@@ -62,7 +62,7 @@ class VideoCache:
     DIRS = ("previews", "staging", "scratch")
 
     def __init__(self, root: Path | None = None):
-        self.root = Path(root) if root else user_dir() / "video-cache"
+        self.root = (Path(root) if root else user_dir() / "video-cache").resolve()
         self.active_dir = self.root / ".active"
         self._lease_lock = threading.Lock()
         for name in (*self.DIRS, "complete", ".active"):

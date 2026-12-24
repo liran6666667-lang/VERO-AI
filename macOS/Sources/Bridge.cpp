@@ -3,10 +3,12 @@
 #include <webp/mux.h>
 #include <onnxruntime_cxx_api.h>
 #include <coreml_provider_factory.h>
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <thread>
 
 size_t encodeWebP(const uint8_t *pixels, int w, int h, float quality,
                   const uint8_t *icc, size_t iccLength, const uint8_t *exif, size_t exifLength,
@@ -33,7 +35,8 @@ void *loadFace(const char *path, bool accelerated, bool gpuOnly, char *error, si
     try {
         static Ort::Env env(ORT_LOGGING_LEVEL_ERROR, "VERO");
         Ort::SessionOptions opt;
-        opt.SetIntraOpNumThreads(4);
+        unsigned hw = std::thread::hardware_concurrency();
+        opt.SetIntraOpNumThreads(static_cast<int>(std::clamp(hw ? hw : 4u, 4u, 12u)));
         opt.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_EXTENDED);
         if (accelerated) Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_CoreML(
             opt, COREML_FLAG_CREATE_MLPROGRAM | COREML_FLAG_ONLY_ALLOW_STATIC_INPUT_SHAPES |

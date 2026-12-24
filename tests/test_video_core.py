@@ -10,7 +10,10 @@ import time
 from pathlib import Path
 
 import numpy as np
-import onnxruntime as ort
+try:
+    import onnxruntime as ort
+except ImportError:
+    ort = None
 from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -422,7 +425,10 @@ def test_general_x4v3_onnx_is_real_model_inference(tmp_path):
     work = tmp_path / "work"
     work.mkdir()
     info = type("Info", (), {"width": 48, "height": 36, "fps": 24.0})()
-    dml = "DmlExecutionProvider" in ort.get_available_providers()
+    dml = (
+        sys.platform == "darwin"
+        or (ort is not None and "DmlExecutionProvider" in ort.get_available_providers())
+    )
     outcome = video_engines.run_onnx_superres(
         source, work, info, model,
         {
@@ -437,7 +443,9 @@ def test_general_x4v3_onnx_is_real_model_inference(tmp_path):
     plain = np.asarray(Image.open(source / "frame_00000001.png"), dtype=np.int16)
     assert actual.shape == plain.shape
     assert float(np.mean(np.abs(actual - plain))) > 0.1
-    assert "DirectML" in outcome.backend or "CPU" in outcome.backend
+    assert any(
+        name in outcome.backend for name in ("DirectML", "Core ML", "CPU")
+    )
 
 
 def test_full_pipeline_audio_and_export(tmp_path):
@@ -713,6 +721,81 @@ def test_batch_exports_every_item_and_keeps_only_final_handoff(tmp_path):
     assert Path(payloads[0]["path"]) == complete[0].resolve()
 
 
+def test_macos_zero_png_streaming_and_handoff(tmp_path):
+    if sys.platform != "darwin":
+        return
+    model = video_catalog.by_id("realesr-animevideov3", "upscale")
+    if not video_engines.can_stream_macos_upscale(model):
+        print("SKIP: macOS Core ML video helper not configured")
+        return
+    from PySide6.QtCore import Qt
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    source = _video(tmp_path / "src.mp4", duration=0.4, size="160x96", fps=10)
+    info = probe_video(source)
+    cache = VideoCache(tmp_path / "cache")
+
+    # 1. Full zero-PNG streaming upscale preserves exact frame count and audio
+    payloads, failures = [], []
+    worker = VideoTaskWorker(
+        source, info, "upscale", model,
+        {
+            "resolution": "2x", "strength": 0.7, "performance": "稳定",
+            "gpu": True, "hardware": {"dml_available": True},
+        },
+        preview=False, cache=cache,
+    )
+    worker.result_ready.connect(payloads.append)
+    worker.failed.connect(failures.append)
+    worker.run()
+    assert not failures and payloads, failures
+    out_info = probe_video(payloads[0]["path"])
+    assert (out_info.width, out_info.height) == (320, 192)
+    assert out_info.frame_count == info.frame_count
+    assert out_info.audio_codec == "aac"
+    assert "Core ML" in payloads[0]["backend"]
+    assert not any((cache.root / "staging").iterdir())
+
+    # 2. Honest CPU-only mode reporting
+    cpu_out = tmp_path / "cpu.mp4"
+    cpu_seen = []
+    cpu_oc = video_engines.run_macos_stream_upscale(
+        source, cpu_out, info, model,
+        {"resolution": "2x", "strength": 1.0, "performance": "低显存"},
+        gpu=False, backend_callback=cpu_seen.append, log_dir=tmp_path / "cpu_log",
+    )
+    assert cpu_oc.backend == "CPU" and all(b == "CPU" for b in cpu_seen)
+    assert probe_video(cpu_out).frame_count == info.frame_count
+
+    # 3. Mid-stream cancellation cleans up all outputs and staging
+    long_src = _video(tmp_path / "long_stream.mp4", duration=1.5, size="320x180", fps=20)
+    long_info = probe_video(long_src)
+    c_cache = VideoCache(tmp_path / "cancel_cache")
+    c_res, c_fail, c_cancelled = [], [], []
+    cw = VideoTaskWorker(
+        long_src, long_info, "upscale", model,
+        {
+            "resolution": "2x", "strength": 0.7, "performance": "最强",
+            "gpu": True, "hardware": {"dml_available": True},
+        },
+        preview=False, cache=c_cache,
+    )
+    cw.result_ready.connect(c_res.append, Qt.DirectConnection)
+    cw.failed.connect(c_fail.append, Qt.DirectConnection)
+    cw.cancelled.connect(lambda: c_cancelled.append(True), Qt.DirectConnection)
+    cw.progress.connect(
+        lambda done, _total, _st: cw.cancel() if done >= 2 else None,
+        Qt.DirectConnection,
+    )
+    th = threading.Thread(target=cw.run)
+    th.start()
+    th.join(15)
+    assert not th.is_alive()
+    assert not c_res and not c_fail and c_cancelled
+    assert not list((c_cache.root / "complete").glob("*.mp4"))
+    assert not any((c_cache.root / "staging").iterdir())
+
+
 def main():
     with tempfile.TemporaryDirectory() as value:
         root = Path(value)
@@ -746,6 +829,9 @@ def main():
         test_cancel_stops_engine_and_cleans_staging(root / "cancel-case")
         test_batch_exports_every_item_and_keeps_only_final_handoff(
             root / "batch-case"
+        )
+        test_macos_zero_png_streaming_and_handoff(
+            root / "macos-stream-case"
         )
     print("video core ok")
 

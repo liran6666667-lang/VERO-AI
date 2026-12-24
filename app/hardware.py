@@ -3,8 +3,7 @@
 import json
 import platform
 import subprocess
-
-import onnxruntime as ort
+import sys
 
 from .paths import user_dir
 
@@ -74,6 +73,13 @@ def _board():
 
 
 def detect() -> dict:
+    if sys.platform == "darwin":
+        from .mac_runtime import hardware
+
+        return hardware()
+
+    import onnxruntime as ort
+
     board = None
     try:
         board = json.loads(CACHE.read_text(encoding="utf-8"))

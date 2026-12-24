@@ -16,6 +16,12 @@ VIDEO_RUNTIME = app_root() / "runtime" / "video" / (
 VIDEO_MODELS_DIR = app_root() / "models"
 VIDEO_MODEL_ICONS_DIR = app_root() / "app" / "assets" / "model_icons"
 
+MACOS_COREML_UPSCALE = {
+    "realesrgan-x4plus": "general",
+    "realesr-general-x4v3": "quick",
+    "realesr-animevideov3": "animevideo",
+}
+
 
 INTERPOLATION_MODELS = [
     {
@@ -169,15 +175,75 @@ def _executable(relative: str) -> Path:
     return root / f"{relative}{suffix}"
 
 
+def _mac_bundle_paths() -> tuple[Path, Path] | None:
+    if sys.platform != "darwin" or os.environ.get("VERO_VIDEO_RUNTIME"):
+        return None
+    try:
+        from . import mac_runtime
+
+        helper_dir = Path(mac_runtime.HELPER).resolve().parent
+        models_dir = Path(mac_runtime.RESOURCES).resolve() / "Models" / "video"
+        return helper_dir, models_dir
+    except Exception:
+        env_helper = os.environ.get("VERO_HELPER")
+        if env_helper:
+            hp = Path(env_helper).resolve()
+            return hp.parent, hp.parent.parent / "Resources" / "Models" / "video"
+        return None
+
+
+def macos_helper_and_models() -> tuple[Path, Path] | None:
+    if sys.platform != "darwin":
+        return None
+    try:
+        from . import mac_runtime
+
+        helper = Path(mac_runtime.HELPER).resolve()
+        models = Path(mac_runtime.RESOURCES).resolve() / "Models"
+        if helper.is_file():
+            return helper, models
+    except Exception:
+        pass
+    env_helper = os.environ.get("VERO_HELPER")
+    if env_helper:
+        hp = Path(env_helper).resolve()
+        if hp.is_file():
+            return hp, hp.parent.parent / "Resources" / "Models"
+    return None
+
+
+def macos_coreml_mode(model: dict) -> str | None:
+    if sys.platform != "darwin":
+        return None
+    mode = MACOS_COREML_UPSCALE.get(model.get("id", ""))
+    if not mode:
+        return None
+    found = macos_helper_and_models()
+    if found is None:
+        return None
+    _helper, models_root = found
+    if (models_root / f"{mode}.mlmodelc").is_dir():
+        return mode
+    return None
+
+
 def runtime_path(model: dict) -> Path:
     engine = model["engine"]
     if engine == "rife":
-        return _executable("rife/rife-ncnn-vulkan")
-    if engine == "realcugan":
-        return _executable("realcugan/realcugan-ncnn-vulkan")
-    if engine == "realesrgan":
-        return _executable("realesrgan/realesrgan-ncnn-vulkan")
-    return VIDEO_MODELS_DIR / model["model_file"]
+        candidate = _executable("rife/rife-ncnn-vulkan")
+    elif engine == "realcugan":
+        candidate = _executable("realcugan/realcugan-ncnn-vulkan")
+    elif engine == "realesrgan":
+        candidate = _executable("realesrgan/realesrgan-ncnn-vulkan")
+    else:
+        return VIDEO_MODELS_DIR / model["model_file"]
+    if not candidate.exists():
+        bundle = _mac_bundle_paths()
+        if bundle is not None:
+            bundled = bundle[0] / candidate.name
+            if bundled.exists():
+                return bundled
+    return candidate
 
 
 def icon_path(model: dict):
@@ -188,22 +254,36 @@ def icon_path(model: dict):
 def model_path(model: dict) -> Path:
     engine = model["engine"]
     if engine == "rife":
-        return runtime_path(model).parent / model["model_dir"]
-    if engine == "realcugan":
-        return runtime_path(model).parent / model["model_dir"]
-    if engine == "realesrgan":
-        return runtime_path(model).parent / "models"
-    return runtime_path(model)
+        sub = ("rife", model["model_dir"])
+        candidate = _executable("rife/rife-ncnn-vulkan").parent / model["model_dir"]
+    elif engine == "realcugan":
+        sub = ("realcugan", model["model_dir"])
+        candidate = _executable("realcugan/realcugan-ncnn-vulkan").parent / model["model_dir"]
+    elif engine == "realesrgan":
+        sub = ("realesrgan", "models")
+        candidate = _executable("realesrgan/realesrgan-ncnn-vulkan").parent / "models"
+    else:
+        return runtime_path(model)
+    if not candidate.exists():
+        bundle = _mac_bundle_paths()
+        if bundle is not None:
+            bundled = bundle[1].joinpath(*sub)
+            if bundled.exists():
+                return bundled
+    return candidate
 
 
 def is_ready(model: dict) -> bool:
-    if sys.platform == "darwin" and model["engine"] == "onnx":
-        try:
-            from .mac_runtime import ready
+    if sys.platform == "darwin":
+        if macos_coreml_mode(model) is not None:
+            return True
+        if model["engine"] == "onnx":
+            try:
+                from .mac_runtime import ready
 
-            return ready({"id": "quick"})
-        except Exception:
-            return False
+                return ready({"id": "quick"})
+            except Exception:
+                return False
     executable = runtime_path(model)
     data = model_path(model)
     if not executable.exists() or not data.exists():
@@ -223,14 +303,16 @@ def is_ready(model: dict) -> bool:
 
 
 def available_backends(model: dict, gpu_available: bool):
+    if sys.platform == "darwin" and macos_coreml_mode(model) is not None:
+        return ("Core ML", "CPU") if gpu_available else ("CPU",)
     if model["engine"] in ("rife", "realcugan", "realesrgan"):
         return ("Vulkan", "CPU") if gpu_available else ("CPU",)
     if sys.platform == "darwin":
         try:
             from .mac_runtime import ready
 
-            if ready({"id": model["id"]}):
-                return ("Core ML",)
+            if ready({"id": "quick"}):
+                return ("Core ML", "CPU") if gpu_available else ("CPU",)
         except Exception:
             pass
     return ("DirectML", "CPU") if gpu_available else ("CPU",)
@@ -247,6 +329,9 @@ def ffmpeg_tool(name: str) -> Path | None:
             VIDEO_RUNTIME / "ffmpeg" / name,
         ]
     )
+    bundle = _mac_bundle_paths()
+    if bundle is not None:
+        candidates.append(bundle[0] / name)
     found = shutil.which(name)
     if found:
         candidates.append(Path(found))

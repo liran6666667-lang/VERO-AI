@@ -581,7 +581,11 @@ class ThemedCombo(QComboBox):
         self._fixed_text = None
         self.setFocusPolicy(Qt.TabFocus)
         self.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.setMinimumContentsLength(4)
+        self.setMinimumContentsLength(1)
+        self.setMinimumWidth(0)
+
+    def minimumSizeHint(self):
+        return QSize(52, super().minimumSizeHint().height())
 
     def setFixedText(self, text):
         self._fixed_text = text
@@ -670,12 +674,12 @@ class ThemedCombo(QComboBox):
         icon = self.itemIcon(self.currentIndex()) if self.currentIndex() >= 0 else QIcon()
         icon_w = 20 if not icon.isNull() else 0
         gap = 6 if icon_w else 0
-        avail = max(10, self.width() - 44 - icon_w - gap)
+        avail = max(10, self.width() - 30 - icon_w - gap)
         shown = fm.elidedText(
             self._fixed_text or self.currentText(), Qt.ElideRight, avail)
         tw = fm.horizontalAdvance(shown)
         total = icon_w + gap + tw
-        x = (self.width() - total) / 2
+        x = max(8.0, min((self.width() - total) / 2, self.width() - 23 - total))
         if icon_w:
             icon.paint(p, int(x), int((self.height() - 20) / 2), 20, 20)
         p.setPen(QColor(THEME["btn_fg"] if self.isEnabled() else THEME["faint"]))
@@ -2706,6 +2710,11 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.interpolate)
         self.stack.addWidget(self.upscale)
         self.stack.addWidget(self.settings)
+        for idx in range(self.stack.count()):
+            self.stack.widget(idx).setSizePolicy(
+                QSizePolicy.Preferred,
+                QSizePolicy.Preferred if idx == 0 else QSizePolicy.Ignored,
+            )
         self.nav_fix.clicked.connect(lambda: self._show_panel(0))
         self.nav_interpolate.clicked.connect(lambda: self._show_panel(1))
         self.nav_upscale.clicked.connect(lambda: self._show_panel(2))
@@ -2720,14 +2729,39 @@ class MainWindow(QMainWindow):
         left.addSpacing(6)
         left.addLayout(nav_wrap)
         left.addSpacing(2)
+        self._sidebar_scroll = None
         if MAC:
             from PySide6.QtWidgets import QScrollArea
-            scroll = QScrollArea()
+
+            class _SidebarScroll(QScrollArea):
+                def _sync_width(self):
+                    w = self.widget()
+                    if w is not None and self.viewport().width() > 0:
+                        w.setFixedWidth(self.viewport().width())
+
+                def resizeEvent(self, ev):
+                    super().resizeEvent(ev)
+                    self._sync_width()
+
+                def viewportEvent(self, ev):
+                    ok = super().viewportEvent(ev)
+                    if ev.type() == QEvent.Resize:
+                        self._sync_width()
+                    return ok
+
+            scroll = _SidebarScroll()
             scroll.setFrameShape(QFrame.NoFrame)
             scroll.setWidgetResizable(True)
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-            scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
+            scroll.setStyleSheet(
+                "QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }"
+                "QScrollBar:vertical { background: transparent; width: 5px; margin: 0; }"
+                "QScrollBar::handle:vertical { background: rgba(128,128,128,0.35); border-radius: 2px; min-height: 24px; }"
+                "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,"
+                "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; height: 0; }"
+            )
             scroll.setWidget(self.stack)
+            self._sidebar_scroll = scroll
             left.addWidget(scroll, 1)
         else:
             left.addWidget(self.stack, 1)
@@ -2806,7 +2840,15 @@ class MainWindow(QMainWindow):
             stylesheet = qss()
             self._style_theme_widget(left_target, applied, stylesheet)
             self._style_right_view(right_view, applied, stylesheet)
+        for idx in range(self.stack.count()):
+            self.stack.widget(idx).setSizePolicy(
+                QSizePolicy.Preferred,
+                QSizePolicy.Preferred if idx == index else QSizePolicy.Ignored,
+            )
         self.stack.setCurrentIndex(index)
+        self.stack.updateGeometry()
+        if self._sidebar_scroll is not None:
+            self._sidebar_scroll._sync_width()
         _select_segment(self.nav_buttons, self.nav_buttons[index])
         if index == 0:
             self.right_stack.setCurrentWidget(self.workspace)

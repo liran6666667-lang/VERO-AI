@@ -125,45 +125,72 @@ class VideoTaskWorker(QThread):
         else:
             clip_duration = self.info.duration
             start = 0.0
-        self.stage.emit("提取视频帧")
-        source_frames = extract_frames(
-            self.source, frames_dir, self.info, start=start,
-            duration=clip_duration, cancel=self._cancel,
-            progress=self._engine_progress, log_path=log_dir / "extract.log",
-        )
-        actual_duration = len(source_frames) / self.info.fps
         gpu = bool(self.params.get("gpu", True))
-        outcome = self._run_inference(
-            frames_dir, staging, gpu, self.params.get("hardware", {}),
-            log_dir / f"{self.module}.log",
-        )
-        output_fps = (
-            outcome.target_fps
-            if outcome.target_fps is not None else self.info.fps
-        )
-        output_frames = max(1, int(outcome.frame_count))
-        self._emit_progress(0, output_frames, "encode")
-        self.stage.emit("编码与封装")
-        if self.preview:
-            output = self.cache.path("previews") / f"{token}.mp4"
-            lease.protect(output)
-            encode_frames(
-                outcome.frames_dir, output, output_fps, source=self.source,
-                info=self.info, start=start, duration=actual_duration,
-                crf=14, preset="fast", include_audio=True,
-                cancel=self._cancel, progress=self._engine_progress,
-                log_path=log_dir / "encode.log",
+        if (
+            self.module == "upscale"
+            and video_engines.can_stream_macos_upscale(self.model)
+        ):
+            output = (
+                self.cache.path("previews") / f"{token}.mp4"
+                if self.preview else self.cache.path("complete") / f"{token}.mp4"
             )
+            lease.protect(output)
+            self.stage.emit("AI 超分")
+            outcome = video_engines.run_macos_stream_upscale(
+                self.source, output, self.info, self.model, self.params, gpu,
+                start=start if self.preview else 0.0,
+                duration=clip_duration if self.preview else None,
+                crf=14 if self.preview else 12,
+                preset="fast",
+                include_audio=True,
+                cancel=self._cancel,
+                progress=self._engine_progress,
+                log_dir=log_dir,
+                backend_callback=self.active_backend.emit,
+            )
+            output_fps = self.info.fps
+            output_frames = max(1, int(outcome.frame_count))
+            actual_duration = output_frames / self.info.fps
         else:
-            output = self.cache.path("complete") / f"{token}.mp4"
-            lease.protect(output)
-            encode_frames(
-                outcome.frames_dir, output, output_fps, source=self.source,
-                info=self.info, start=0.0, duration=actual_duration,
-                crf=12, preset="fast", include_audio=True,
-                cancel=self._cancel, progress=self._engine_progress,
-                log_path=log_dir / "encode.log",
+            self.stage.emit("提取视频帧")
+            source_frames = extract_frames(
+                self.source, frames_dir, self.info, start=start,
+                duration=clip_duration, cancel=self._cancel,
+                progress=self._engine_progress, log_path=log_dir / "extract.log",
+                gpu=gpu,
             )
+            actual_duration = len(source_frames) / self.info.fps
+            outcome = self._run_inference(
+                frames_dir, staging, gpu, self.params.get("hardware", {}),
+                log_dir / f"{self.module}.log",
+            )
+            output_fps = (
+                outcome.target_fps
+                if outcome.target_fps is not None else self.info.fps
+            )
+            output_frames = max(1, int(outcome.frame_count))
+            self._emit_progress(0, output_frames, "encode")
+            self.stage.emit("编码与封装")
+            if self.preview:
+                output = self.cache.path("previews") / f"{token}.mp4"
+                lease.protect(output)
+                encode_frames(
+                    outcome.frames_dir, output, output_fps, source=self.source,
+                    info=self.info, start=start, duration=actual_duration,
+                    crf=14, preset="fast", include_audio=True,
+                    cancel=self._cancel, progress=self._engine_progress,
+                    log_path=log_dir / "encode.log", gpu=gpu,
+                )
+            else:
+                output = self.cache.path("complete") / f"{token}.mp4"
+                lease.protect(output)
+                encode_frames(
+                    outcome.frames_dir, output, output_fps, source=self.source,
+                    info=self.info, start=0.0, duration=actual_duration,
+                    crf=12, preset="fast", include_audio=True,
+                    cancel=self._cancel, progress=self._engine_progress,
+                    log_path=log_dir / "encode.log", gpu=gpu,
+                )
         if self._cancel.is_set():
             raise VideoCancelled()
         self.stage.emit("校验处理结果")

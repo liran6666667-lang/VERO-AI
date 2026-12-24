@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import subprocess
+import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -88,7 +91,8 @@ def _run(command, cancel=None, log_path: Path | None = None, timeout=24 * 3600,
     started = time.monotonic()
     proc = None
     reader = None
-    frame_state = {"count": 0}
+    pending_counts: list[int] = []
+    counts_lock = threading.Lock()
     try:
         popen_command = [str(item) for item in command]
         if progress is not None:
@@ -98,6 +102,7 @@ def _run(command, cancel=None, log_path: Path | None = None, timeout=24 * 3600,
             )
 
             def drain_progress():
+                highest = 0
                 try:
                     for raw in proc.stdout:
                         if log_file is not None:
@@ -106,9 +111,11 @@ def _run(command, cancel=None, log_path: Path | None = None, timeout=24 * 3600,
                         line = raw.decode("utf-8", errors="replace").strip()
                         if line.startswith("frame="):
                             try:
-                                frame_state["count"] = max(
-                                    frame_state["count"], int(line[6:])
-                                )
+                                val = int(line[6:].strip())
+                                if val > highest:
+                                    highest = val
+                                    with counts_lock:
+                                        pending_counts.append(val)
                             except ValueError:
                                 pass
                 finally:
@@ -127,6 +134,20 @@ def _run(command, cancel=None, log_path: Path | None = None, timeout=24 * 3600,
                 stdin=subprocess.DEVNULL, creationflags=_creation_flags(),
             )
         last_frame = -1
+
+        def flush_progress():
+            nonlocal last_frame
+            if progress is None:
+                return
+            with counts_lock:
+                batch = list(pending_counts)
+                pending_counts.clear()
+            for count_val in batch:
+                if count_val != last_frame:
+                    last_frame = count_val
+                    total = max(1, int(progress_total or count_val or 1))
+                    progress(min(count_val, total), total)
+
         while proc.poll() is None:
             if cancel is not None and cancel.is_set():
                 proc.terminate()
@@ -136,17 +157,15 @@ def _run(command, cancel=None, log_path: Path | None = None, timeout=24 * 3600,
                     proc.kill()
                     proc.wait(3)
                 raise VideoCancelled()
-            if progress is not None and frame_state["count"] != last_frame:
-                last_frame = frame_state["count"]
-                total = max(1, int(progress_total or last_frame or 1))
-                progress(min(last_frame, total), total)
+            flush_progress()
             if time.monotonic() - started > timeout:
                 proc.kill()
                 proc.wait()
                 raise VideoError("媒体处理超时。")
-            time.sleep(0.05)
+            time.sleep(0.015)
         if reader is not None:
             reader.join(timeout=3)
+        flush_progress()
         if proc.returncode != 0:
             detail = ""
             if log_path and log_path.exists():
@@ -254,21 +273,27 @@ def _progress_count(directory, total):
 
 
 def extract_frames(source, output_dir, info: VideoInfo, start=0.0,
-                   duration=None, progress=None, cancel=None, log_path=None):
+                   duration=None, progress=None, cancel=None, log_path=None,
+                   gpu=False):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     duration = info.duration if duration is None else max(0.001, float(duration))
     start = max(0.0, min(float(start), max(0.0, info.duration - duration)))
-    command = [
-        _tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin",
-        *(["-progress", "pipe:1", "-nostats", "-stats_period", "0.1"]
-          if progress else []),
-        "-ss", f"{start:.6f}", "-i", str(source),
-        "-t", f"{duration:.6f}", "-map", "0:v:0", "-an", "-sn", "-dn",
-        "-vf", f"fps={info.fps:.9f}", "-fps_mode", "cfr",
-        "-pix_fmt", "rgb24", "-start_number", "1",
-        str(output_dir / "frame_%08d.png"),
-    ]
+
+    def build_cmd(hwaccel: bool):
+        return [
+            _tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin",
+            *(["-progress", "pipe:1", "-nostats", "-stats_period", "0.02"]
+              if progress else []),
+            *(["-hwaccel", "videotoolbox"] if hwaccel else []),
+            "-ss", f"{start:.6f}", "-i", str(source),
+            "-t", f"{duration:.6f}", "-map", "0:v:0", "-an", "-sn", "-dn",
+            "-vf", f"fps={info.fps:.9f}", "-fps_mode", "cfr",
+            "-pix_fmt", "rgb24", "-compression_level", "1",
+            "-start_number", "1",
+            str(output_dir / "frame_%08d.png"),
+        ]
+
     expected = max(1, round(duration * info.fps))
     if progress:
         progress(0, expected, "extract")
@@ -276,10 +301,21 @@ def extract_frames(source, output_dir, info: VideoInfo, start=0.0,
     def report(done, total):
         progress(done, total, "extract")
 
-    _run(
-        command, cancel=cancel, log_path=log_path,
-        progress=report if progress else None, progress_total=expected,
-    )
+    use_hw = bool(sys.platform == "darwin" and gpu)
+    try:
+        _run(
+            build_cmd(use_hw), cancel=cancel, log_path=log_path,
+            progress=report if progress else None, progress_total=expected,
+        )
+    except VideoError:
+        if not use_hw or (cancel is not None and cancel.is_set()):
+            raise
+        for stale in output_dir.glob("*.png"):
+            stale.unlink(missing_ok=True)
+        _run(
+            build_cmd(False), cancel=cancel, log_path=log_path,
+            progress=report if progress else None, progress_total=expected,
+        )
     frames = frame_paths(output_dir)
     if not frames:
         raise VideoError("未能从视频中提取任何帧。")
@@ -327,10 +363,31 @@ def normalize_upscaled_frames(model_dir, source_dir, output_dir, target_size,
     output_dir.mkdir(parents=True, exist_ok=True)
     count = min(len(model_frames), len(source_frames))
     strength = max(0.0, min(1.0, float(strength)))
-    for index in range(count):
+    target_size = (int(target_size[0]), int(target_size[1]))
+
+    # Zero-recompression fast path when enhanced frames already match target_size at 100% strength.
+    if strength >= 0.9999:
+        with Image.open(model_frames[0]) as first_img:
+            already_sized = first_img.size == target_size
+        if already_sized:
+            for index in range(count):
+                if cancel is not None and cancel.is_set():
+                    raise VideoCancelled()
+                dst = output_dir / f"frame_{index + 1:08d}.png"
+                dst.unlink(missing_ok=True)
+                try:
+                    os.link(model_frames[index], dst)
+                except OSError:
+                    shutil.copyfile(model_frames[index], dst)
+                if progress:
+                    progress(index + 1, count, "normalize")
+            return output_dir
+
+    def process_one(index: int):
         if cancel is not None and cancel.is_set():
             raise VideoCancelled()
-        enhanced = Image.open(model_frames[index]).convert("RGB")
+        with Image.open(model_frames[index]) as raw_im:
+            enhanced = raw_im.convert("RGB")
         if enhanced.size != target_size:
             enhanced = enhanced.resize(target_size, Image.Resampling.LANCZOS)
         if strength < 1.0:
@@ -344,6 +401,25 @@ def normalize_upscaled_frames(model_dir, source_dir, output_dir, target_size,
         enhanced.save(
             output_dir / f"frame_{index + 1:08d}.png", compress_level=1
         )
+
+    if count >= 2:
+        workers = min(8, os.cpu_count() or 4, count)
+        done_count = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(process_one, idx) for idx in range(count)]
+            for fut in futures:
+                if cancel is not None and cancel.is_set():
+                    for pending in futures:
+                        pending.cancel()
+                    raise VideoCancelled()
+                fut.result()
+                done_count += 1
+                if progress:
+                    progress(done_count, count, "normalize")
+        return output_dir
+
+    for index in range(count):
+        process_one(index)
         if progress:
             progress(index + 1, count, "normalize")
     return output_dir
@@ -351,13 +427,20 @@ def normalize_upscaled_frames(model_dir, source_dir, output_dir, target_size,
 
 def _guard_metrics(source_dir):
     source_frames = frame_paths(source_dir)
-    thumbs = []
-    for path in source_frames:
+
+    def load_thumb(path: Path):
         with Image.open(path) as image:
             thumb = image.convert("RGB").resize(
                 (160, 90), Image.Resampling.BILINEAR
             )
-            thumbs.append(np.asarray(thumb, dtype=np.int16))
+            return np.asarray(thumb, dtype=np.int16)
+
+    if len(source_frames) >= 8:
+        workers = min(8, os.cpu_count() or 4)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            thumbs = list(pool.map(load_thumb, source_frames))
+    else:
+        thumbs = [load_thumb(path) for path in source_frames]
     diffs = []
     repeats = set()
     for left, right in zip(thumbs, thumbs[1:]):
@@ -430,41 +513,70 @@ def _audio_args(source, info: VideoInfo, output_path: Path, start=0.0,
 def encode_frames(frames_dir, output_path, fps, source=None,
                   info: VideoInfo | None = None, start=0.0, duration=None,
                   crf=12, preset="fast", include_audio=True, cancel=None,
-                  progress=None, log_path=None):
+                  progress=None, log_path=None, gpu=False):
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     frames = frame_paths(frames_dir)
     if not frames:
         raise VideoError("没有可编码的视频帧。")
-    command = [
-        _tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-        *(["-progress", "pipe:1", "-nostats", "-stats_period", "0.1"]
-          if progress else []),
-        "-framerate", f"{float(fps):.9f}", "-start_number", "1",
-        "-i", str(Path(frames_dir) / "frame_%08d.png"),
-    ]
     audio_args = (
         _audio_args(source, info, output_path, start, duration, include_audio)
         if source is not None and info is not None else []
     )
-    command.extend(audio_args)
-    command.extend(["-map", "0:v:0"])
-    command.extend([
-        "-c:v", "libx264", "-preset", str(preset), "-crf", str(crf),
-        "-pix_fmt", "yuv420p", "-vf",
-        "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-movflags", "+faststart",
-    ])
-    if not audio_args:
-        command.append("-an")
-    command.extend(["-shortest", str(output_path)])
+
+    use_vt = False
+    if sys.platform == "darwin" and gpu:
+        try:
+            with Image.open(frames[0]) as first_frame:
+                fw, fh = first_frame.size
+            use_vt = fw >= 128 and fh >= 128
+        except OSError:
+            use_vt = False
+
+    def build_cmd(videotoolbox: bool):
+        cmd = [
+            _tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            *(["-progress", "pipe:1", "-nostats", "-stats_period", "0.02"]
+              if progress else []),
+            "-framerate", f"{float(fps):.9f}", "-start_number", "1",
+            "-i", str(Path(frames_dir) / "frame_%08d.png"),
+            *audio_args,
+            "-map", "0:v:0",
+        ]
+        if videotoolbox:
+            qv = "82" if int(crf) <= 12 else "76"
+            cmd.extend([
+                "-c:v", "h264_videotoolbox", "-q:v", qv, "-profile:v", "high",
+                "-allow_sw", "1", "-pix_fmt", "yuv420p",
+                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-movflags", "+faststart",
+            ])
+        else:
+            cmd.extend([
+                "-c:v", "libx264", "-preset", str(preset), "-crf", str(crf),
+                "-pix_fmt", "yuv420p", "-vf",
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-movflags", "+faststart",
+            ])
+        if not audio_args:
+            cmd.append("-an")
+        cmd.extend(["-shortest", str(output_path)])
+        return cmd
 
     def report(done, total):
         progress(done, total, "encode")
 
-    _run(
-        command, cancel=cancel, log_path=log_path,
-        progress=report if progress else None, progress_total=len(frames),
-    )
+    try:
+        _run(
+            build_cmd(use_vt), cancel=cancel, log_path=log_path,
+            progress=report if progress else None, progress_total=len(frames),
+        )
+    except VideoError:
+        if not use_vt or (cancel is not None and cancel.is_set()):
+            raise
+        output_path.unlink(missing_ok=True)
+        _run(
+            build_cmd(False), cancel=cancel, log_path=log_path,
+            progress=report if progress else None, progress_total=len(frames),
+        )
     if progress:
         progress(len(frames), len(frames), "encode")
     return output_path
@@ -484,13 +596,17 @@ def _encoder_options(codec, gpu, hardware):
             vendor = "amd"
         elif "intel" in names:
             vendor = "intel"
+        elif "apple" in names or sys.platform == "darwin":
+            vendor = "apple"
     if codec in ("h265", "hevc"):
-        cpu, hardware_map = "libx265", {
+        codec, cpu, hardware_map = "h265", "libx265", {
             "nvidia": "hevc_nvenc", "amd": "hevc_amf", "intel": "hevc_qsv",
+            "apple": "hevc_videotoolbox",
         }
     else:
         codec, cpu, hardware_map = "h264", "libx264", {
             "nvidia": "h264_nvenc", "amd": "h264_amf", "intel": "h264_qsv",
+            "apple": "h264_videotoolbox",
         }
     encoder = hardware_map.get(vendor, cpu) if gpu else cpu
     return codec, encoder, cpu
@@ -515,7 +631,7 @@ def encode_export(source_video, output_path, codec, bitrate_kbps, gpu,
     def command_for(selected):
         cmd = [
             _tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin",
-            *(["-progress", "pipe:1", "-nostats", "-stats_period", "0.1"]
+            *(["-progress", "pipe:1", "-nostats", "-stats_period", "0.02"]
               if progress else []),
             "-y", "-i", str(source_video), "-map", "0:v:0",
         ]
@@ -530,6 +646,8 @@ def encode_export(source_video, output_path, codec, bitrate_kbps, gpu,
             "-bufsize", f"{bitrate * 2}k", "-pix_fmt", "yuv420p",
             "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
         ])
+        if codec_name == "h265" and output_path.suffix.lower() in (".mp4", ".mov", ".m4v"):
+            cmd.extend(["-tag:v", "hvc1"])
         if output_path.suffix.lower() == ".mp4":
             cmd.extend(["-movflags", "+faststart"])
         cmd.extend(["-map_metadata", "0", str(output_path)])

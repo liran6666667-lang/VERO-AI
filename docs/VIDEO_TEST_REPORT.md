@@ -88,14 +88,33 @@ Additional model pass on the 640×480 anime sample:
 A synthetic moving test pattern is used in the committed automated tests so the
 repository remains distributable without carrying third-party footage.
 
+## Apple Silicon (macOS arm64) verification
+
+- Host: Apple M4 (10-core CPU / 10-core GPU / 16-core Neural Engine, 16 GB unified memory, fanless MacBook Air)
+- OS: macOS 15.7.3 (`arm64`, deployment target `13.3`, `sysctl.proc_translated = 0`, 111/111 bundled Mach-O binaries verified native `arm64`)
+- Image & Core ML video backend: Core ML (`MLProgram` FP16, `MLComputePlan` verified `1026/1026` ops on ANE / GPU with `0` CPU fallback) + `Accelerate` (`vImage`/`vDSP`) + closed-loop ANE/GPU tile balancer + ONNX Runtime 1.22.0 (`arm64`, CodeFormer)
+- Video ncnn backend: native `arm64` MoltenVK / Metal (`[0 Apple M4]`, FP16/INT8, adaptive M-chip threads & tiling for RIFE and Real-CUGAN)
+- Media tools: native `arm64` FFmpeg / ffprobe 8.0.1 (`VideoToolbox` HW decode/encode `h264_videotoolbox` / `hevc_videotoolbox`, `libx264`, `libx265`)
+
+Measured passes on Apple M4:
+
+- `VERO.app --selftest`, 40 Swift `EngineRegression` checks (all 7 Core ML models including `animevideo`), `OriginalUI.py` (including original `ParticleSlider` SHA-256), `test_theme_ui.py` (`0.02 ms` click / `11.22 ms` theme apply), `LaunchCheck.swift`, and `PortraitPro.py` (`CodeFormer` end-to-end face restoration) all passed.
+- `tests/test_video_core.py` (all 18 real-inference suites including macOS zero-PNG streaming, honest CPU mode, and mid-stream cancellation) and `tests/smoke_video_ui.py` (`25.9 ms` timeline scrub latency) passed on the packaged `arm64` engines.
+- Confirmed upstream `realesrgan-ncnn-vulkan -g -1` exits with code `255` (`invalid gpu device`, `0` frames), while `realcugan-ncnn-vulkan -g -1` and `rife-ncnn-vulkan -g -1` succeed. macOS `VERO 3D / 通用增强 / 轻量` now route to Core ML (`VEROEngine`) with true `.cpuOnly` execution when GPU is disabled, and the non-CoreML fallback path explicitly blocks broken `-g -1` calls.
+- **1080P (30 FPS) → 4K (3840×2160) & 30→60 FPS benchmark summary on Apple M4 (16 GB, strength=0.7, zero model swaps)**:
+  - **VERO 3D (23-block `Real-ESRGAN x4plus`)**: Baseline `55,724.9 ms/frame` (`0.018 FPS`, `~16,717 s` / 4h38m for 300 frames, `900` PNGs / `~6.04 GB` disk writes) → Optimized 2s preview `470.72 s` (`7,789.2 ms/f`, `7.15×` faster) and sustained 10s (300 frames, 47.5 min continuous passive cooling) `2,848.21 s` (`9,493.2 ms/f`, `5.87×` faster, `first 100f = 9,465.8 ms` vs `last 100f = 9,575.3 ms` = `1.16%` thermal drift, `0` PNGs, `1,025.9 MB` peak RSS, `300` frames, `10.000s`, `0.00 ms` A/V sync delta, `37.55 dB` PSNR / `1.31/255` MAE vs baseline ncnn 4K PNGs, `70.94 dB` Core ML FP16 vs PyTorch FP32).
+  - **VERO 轻量 (`realesr-animevideov3`)**: Baseline `5,316.1 ms/frame` (`~1,595 s` for 300 frames) → Optimized 2s preview `24.24 s` (`2.48 FPS`, `394.4 ms/f`, `13.5×` faster, `90.8%` avg / `96%` max GPU util alongside ANE) and 3× consecutive 10s runs (900 frames): `180.49 s` / `181.15 s` / `189.84 s` (`8.4×–8.8×` faster, `0` PNGs, `thermal_peak = fair`).
+  - **VERO 通用增强 (`realesr-general-x4v3`)**: Baseline `3,248.5 ms/frame` (`~975 s` for 300 frames) → Optimized 2s preview `43.28 s` (`1.39 FPS`, `706.7 ms/f`, `4.60×` faster, `93.7%` avg / `100%` max GPU util) and heat-soaked 10s (300 frames) `356.06 s` (`0.843 FPS`, `2.74×` faster, `0` PNGs).
+  - **VERO 2D (`Real-CUGAN models-se`)**: Baseline `3,940.4 ms/frame` → Optimized `1,820.7 ms/frame` (`2.16×` faster, `95.8%` avg / `100%` max GPU util).
+  - **VERO Pro (`RIFE v4.6`, 10s 1080p 30→60 FPS, 600 frames)**: Baseline `~115 s` (`5.2 out FPS`) → Optimized `37.25 s` (`16.11 out FPS`, `extract 1.19 s`, `infer+guard 33.27 s`, `VideoToolbox encode 2.78 s`, `89.6%` avg / `100%` max GPU util).
+  - **All 6 Photo Core ML models (`1920×1080` input)**: `1.32×–1.57×` faster (`general` `9.08s→6.36s`, `quick` `1.39s→0.96s`, `anime` `3.08s→2.33s`, `light` `3.08s→1.99s`, `clean` `1.31s→0.93s`, `photo` `7.09s→4.51s`; PSNR `47.99–65.46 dB`).
+- Hardware export verified on Apple M4 Media Engine for both `h264_videotoolbox` (MP4/H.264 + AAC, 4K `-q:v 82` PSNR `54.17 dB`) and `hevc_videotoolbox` (MP4/HEVC `hvc1` + AAC), with automatic fallback to `libx264` / `libx265`.
+
 ## Not verified on this host
 
-- NVIDIA CUDA / TensorRT video paths: no NVIDIA GPU on the test host.
-- Intel iGPU DirectML / QSV paths: no Intel iGPU on the test host.
-- Apple Silicon Core ML video throughput and macOS packaging: no Mac host.
+- NVIDIA CUDA / TensorRT video paths: no NVIDIA GPU on the test hosts.
+- Intel iGPU DirectML / QSV paths: no Intel iGPU on the test hosts.
 - RIFE Practical-RIFE 4.26 weights: upstream distributes them through Google
-  Drive/Baidu Netdisk; no official verified Windows ncnn 4.26 runtime is
+  Drive/Baidu Netdisk; no official verified ncnn 4.26 runtime is
   available. VERO Pro uses the tested RIFE v4.6 fallback and discloses that version.
-- Code signing: no trusted CA private key is present. No certificate or
-  signature was fabricated. The installer remains unsigned until the publisher
-  supplies a real code-signing certificate.
+- Code signing / Apple notarization: Windows installer is unsigned; macOS bundle uses local ad-hoc `codesign` (`--sign -`) without an Apple Developer ID certificate or notarization.

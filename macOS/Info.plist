@@ -28,6 +28,19 @@
             <string>public.heic</string><string>public.heif</string>
             <string>org.webmproject.webp</string><string>com.microsoft.bmp</string>
         </array>
+    </dict><dict>
+        <key>CFBundleTypeName</key><string>视频</string>
+        <key>CFBundleTypeRole</key><string>Viewer</string>
+        <key>LSHandlerRank</key><string>Alternate</string>
+        <key>LSItemContentTypes</key><array>
+            <string>public.movie</string><string>public.mpeg-4</string>
+            <string>com.apple.quicktime-movie</string><string>public.avi</string>
+            <string>org.webmproject.webm</string>
+        </array>
+        <key>CFBundleTypeExtensions</key><array>
+            <string>mp4</string><string>mkv</string><string>mov</string>
+            <string>m4v</string><string>avi</string><string>webm</string>
+        </array>
     </dict></array>
 </dict>
 </plist>

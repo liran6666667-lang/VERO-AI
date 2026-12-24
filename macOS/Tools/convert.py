@@ -11,23 +11,25 @@ from torch import nn
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from archs import RRDBNet, UNetRes
 
-# Margins are discarded after inference, so all tiles share a static shape.
+# Margins are discarded after inference, so all tiles share a static (H, W) shape.
+# Inner effective tile for all conv models is 640x360 (exact 3x3 = 9 tiles on 1080p).
 SPECS = {
-    "anime": ("RealESRGAN_x4plus_anime_6B.pth", 3, 160),
-    "general": ("RealESRGAN_x4plus.pth", 3, 160),
-    "light": ("RealESRGAN_x2plus.pth", 12, 160),
-    "clean": ("drunet_color.pth", 4, 320),
-    "quick": ("realesr-general-x4v3.pth", 3, 256),
-    "photo": ("scunet_color_real_psnr.pth", 3, 192),
+    "anime": ("RealESRGAN_x4plus_anime_6B.pth", 3, 392, 672),
+    "animevideo": ("realesr-animevideov3.pth", 3, 392, 672),
+    "general": ("RealESRGAN_x4plus.pth", 3, 392, 672),
+    "light": ("RealESRGAN_x2plus.pth", 12, 212, 352),
+    "clean": ("drunet_color.pth", 4, 424, 704),
+    "quick": ("realesr-general-x4v3.pth", 3, 392, 672),
+    "photo": ("scunet_color_real_psnr.pth", 3, 192, 192),
 }
 
 
 class SRVGG(nn.Module):
-    """Real-ESRGAN general x4v3 network, including the nearest residual."""
-    def __init__(self):
+    """Real-ESRGAN SRVGGNetCompact network, including the nearest residual."""
+    def __init__(self, num_conv=32):
         super().__init__()
         layers = [nn.Conv2d(3, 64, 3, padding=1), nn.PReLU(64)]
-        for _ in range(32):
+        for _ in range(num_conv):
             layers.extend((nn.Conv2d(64, 64, 3, padding=1), nn.PReLU(64)))
         layers.append(nn.Conv2d(64, 48, 3, padding=1))
         self.body = nn.Sequential(*layers)
@@ -44,7 +46,9 @@ def network(name, path):
         from archs_scunet import SCUNet
         model = SCUNet(input_resolution=192)
     elif name == "quick":
-        model = SRVGG()
+        model = SRVGG(num_conv=32)
+    elif name == "animevideo":
+        model = SRVGG(num_conv=16)
     else:
         model = RRDBNet(num_in_ch=SPECS[name][1], num_block=6 if name == "anime" else 23)
     state = torch.load(path, map_location="cpu", weights_only=True)
@@ -82,11 +86,11 @@ class FixedAttention(nn.Module):
 
 
 def export(name, root):
-    filename, channels, side = SPECS[name]
-    print("Preparing", name, flush=True)
+    filename, channels, height, width = SPECS[name]
+    print("Preparing", name, f"({width}x{height})", flush=True)
     net = network(name, root / "weights" / filename)
     torch.manual_seed(160)
-    sample = torch.rand(1, channels, side, side)
+    sample = torch.rand(1, channels, height, width)
     if name == "clean":
         sample[:, 3] = 15 / 255
     with torch.no_grad():

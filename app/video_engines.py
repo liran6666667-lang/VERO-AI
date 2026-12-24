@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,8 +17,10 @@ from PIL import Image
 
 from . import video_catalog
 from .video_media import (
+    MP4_AUDIO_COPY,
     VideoCancelled,
     VideoError,
+    _tool,
     apply_interpolation_guards,
     detect_frame_guards,
     frame_paths,
@@ -121,6 +124,43 @@ def _threads(performance):
     }.get(performance, "2:2:2")
 
 
+def _mac_memory_gb() -> int:
+    try:
+        raw = subprocess.check_output(
+            ["/usr/sbin/sysctl", "-n", "hw.memsize"], text=True, timeout=2
+        ).strip()
+        return int(raw) // (1024 ** 3)
+    except Exception:
+        return 16
+
+
+def _mac_ncnn_threads(performance, gpu: bool) -> str:
+    if sys.platform != "darwin" or not gpu:
+        return _threads(performance)
+    if performance == "低显存":
+        return "1:1:1"
+    cores = os.cpu_count() or 8
+    mem_gb = _mac_memory_gb()
+    if mem_gb < 12:
+        return "2:2:2" if performance == "最强" else "1:2:2"
+    if performance == "稳定":
+        return "2:3:3" if cores >= 8 else "1:2:2"
+    if cores >= 14:
+        return "6:6:6"
+    if cores >= 8:
+        return "4:4:4"
+    return "2:2:2"
+
+
+def _mac_cugan_tile(performance, gpu: bool) -> int:
+    if sys.platform != "darwin" or not gpu:
+        return 0
+    mem_gb = _mac_memory_gb()
+    if performance == "低显存" or mem_gb < 12:
+        return 256
+    return 400 if performance == "最强" else 384
+
+
 def _notify_backend(callback, label):
     if callback is not None:
         callback(label)
@@ -183,7 +223,7 @@ def run_rife(source_dir, work_dir, info, model, params, gpu, cancel=None,
             compat_dir.symlink_to(model_dir, target_is_directory=True)
         except OSError:
             shutil.copytree(model_dir, compat_dir)
-    threads = _threads(params.get("performance", "最强"))
+    threads = _mac_ncnn_threads(params.get("performance", "最强"), bool(gpu))
 
     def command(gpu_id):
         command_line = [
@@ -252,13 +292,15 @@ def run_realcugan(source_dir, work_dir, info, model, params, gpu, cancel=None,
     model_dir = video_catalog.model_path(model)
     denoise = int(params.get("denoise", 0))
     denoise = -1 if denoise <= 0 else max(1, min(3, denoise))
-    threads = _threads(params.get("performance", "最强"))
+    perf = params.get("performance", "最强")
+    threads = _mac_ncnn_threads(perf, bool(gpu))
+    tile_sz = _mac_cugan_tile(perf, bool(gpu))
 
     def command(gpu_id):
         return [
             executable, "-i", source_dir, "-o", raw_dir, "-s", internal,
             "-n", denoise, "-m", model_dir, "-g", gpu_id, "-j", threads,
-            "-t", 0, "-f", "png",
+            "-t", tile_sz, "-f", "png",
         ]
 
     backend = _run_ncnn_with_fallback(
@@ -279,6 +321,14 @@ def run_realcugan(source_dir, work_dir, info, model, params, gpu, cancel=None,
 
 def run_realesrgan(source_dir, work_dir, info, model, params, gpu, cancel=None,
                    progress=None, log_path=None, backend_callback=None):
+    if sys.platform == "darwin":
+        coreml_mode = video_catalog.macos_coreml_mode(model)
+        if coreml_mode is not None:
+            return _run_macos_coreml(
+                source_dir, work_dir, info, params, gpu, cancel, progress,
+                backend_callback, mode_name=coreml_mode,
+                model_title=model["name"],
+            )
     source = frame_paths(source_dir)
     size = output_size(
         info, params.get("resolution", "original"),
@@ -288,7 +338,7 @@ def run_realesrgan(source_dir, work_dir, info, model, params, gpu, cancel=None,
     raw_dir.mkdir(parents=True, exist_ok=True)
     executable = video_catalog.runtime_path(model)
     model_dir = video_catalog.model_path(model)
-    threads = _threads(params.get("performance", "最强"))
+    threads = _mac_ncnn_threads(params.get("performance", "最强"), bool(gpu))
 
     def command(gpu_id):
         return [
@@ -297,11 +347,19 @@ def run_realesrgan(source_dir, work_dir, info, model, params, gpu, cancel=None,
             "-j", threads, "-f", "png",
         ]
 
-    backend = _run_ncnn_with_fallback(
-        command, raw_dir, len(source), bool(gpu), cancel, progress,
-        "upscale", Path(log_path or Path(work_dir) / "realesrgan.log"),
-        backend_callback,
+    # Upstream realesrgan-ncnn-vulkan rejects -g -1 with "invalid gpu device" (exit 255).
+    # Never report or attempt a broken -g -1 CPU fallback on this binary.
+    if not gpu:
+        raise VideoError(
+            f"{model['name']} 的 ncnn 引擎不支持纯 CPU（-g -1）模式；"
+            "请开启 GPU 加速，或切换至支持 CPU 模式的模型（如 VERO 通用增强 / VERO 2D）。"
+        )
+    _notify_backend(backend_callback, "Vulkan GPU")
+    _process(
+        command(0), raw_dir, len(source), cancel, progress, "upscale",
+        Path(log_path or Path(work_dir) / "realesrgan.log"),
     )
+    backend = "Vulkan GPU"
     final_dir = Path(work_dir) / "final-frames"
     normalize_upscaled_frames(
         raw_dir, source_dir, final_dir, size, params.get("strength", 1.0),
@@ -374,76 +432,320 @@ def run_onnx_superres(source_dir, work_dir, info, model, params, gpu,
 
 
 def _run_macos_coreml(source_dir, work_dir, info, params, gpu, cancel,
-                      progress, backend_callback=None):
-    """Use the existing Core ML helper for video frames on Apple Silicon."""
-    from . import mac_runtime
-
-    helper = Path(mac_runtime.HELPER)
-    if not helper.is_file():
+                      progress, backend_callback=None, mode_name="quick",
+                      model_title="Real-ESRGAN General x4v3"):
+    """Use the resident Core ML + Accelerate helper for directory frames on Apple Silicon."""
+    found = video_catalog.macos_helper_and_models()
+    if found is None:
         raise VideoError("未找到 VERO Core ML 推理程序。")
+    helper = found[0]
     source = frame_paths(source_dir)
-    raw_dir = Path(work_dir) / "coreml-raw"
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    tile = {"最强": 384, "稳定": 256, "低显存": 128}.get(
-        params.get("performance"), 384
-    )
-    _notify_backend(backend_callback, "Core ML" if gpu else "CPU")
-    for index, frame in enumerate(source):
-        if cancel is not None and cancel.is_set():
-            raise VideoCancelled()
-        frame_out = Path(work_dir) / "coreml" / f"{index:08d}"
-        frame_out.mkdir(parents=True, exist_ok=True)
-        command = [
-            str(helper), str(frame), "", "quick", "1", "4", "png",
-            "auto" if gpu else "cpu", str(frame_out), str(tile),
-        ]
-        log_path = Path(work_dir) / f"coreml-{index:08d}.log"
-        with log_path.open("wb") as log:
-            proc = subprocess.Popen(
-                command, stdout=log, stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-            )
-            while proc.poll() is None:
-                if cancel is not None and cancel.is_set():
-                    _stop(proc)
-                    raise VideoCancelled()
-                time.sleep(0.08)
-        output_text = log_path.read_text(encoding="utf-8", errors="replace")
-        if proc.returncode != 0:
-            raise VideoError(f"Core ML 视频帧推理失败：{output_text[-1200:]}")
-        output_path = None
-        for line in output_text.splitlines():
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            output_path = event.get("result") or output_path
-        if not output_path or not Path(output_path).is_file():
-            matches = frame_paths(frame_out) or [
-                path for path in frame_out.glob("*") if path.is_file()
-            ]
-            output_path = str(matches[0]) if matches else None
-        if not output_path:
-            raise VideoError("Core ML 未返回视频帧结果。")
-        with Image.open(output_path) as image:
-            image.convert("RGB").save(
-                raw_dir / f"frame_{index + 1:08d}.png", compress_level=1
-            )
-        if progress:
-            progress(index + 1, len(source), "upscale")
+    if not source:
+        raise VideoError("未能读取待处理的视频帧。")
     size = output_size(
         info, params.get("resolution", "original"),
         params.get("width"), params.get("height"),
     )
     final_dir = Path(work_dir) / "final-frames"
-    normalize_upscaled_frames(
-        raw_dir, source_dir, final_dir, size, params.get("strength", 1.0),
-        progress=progress, cancel=cancel,
+    final_dir.mkdir(parents=True, exist_ok=True)
+    tile = {"最强": 384, "稳定": 256, "低显存": 64}.get(
+        params.get("performance"), 384
     )
+    strength = max(0.0, min(1.0, float(params.get("strength", 1.0))))
+    actual_backend = "Core ML" if gpu else "CPU"
+    _notify_backend(backend_callback, actual_backend)
+    batch_cmd = [
+        str(helper), "--video-frames", str(source_dir), str(final_dir),
+        str(mode_name), str(size[0]), str(size[1]), f"{strength:.6f}",
+        "auto" if gpu else "cpu", str(tile),
+    ]
+    batch_log = Path(work_dir) / f"coreml-{mode_name}-batch.log"
+    proc = subprocess.Popen(
+        batch_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+        errors="replace",
+    )
+    lines = []
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            lines.append(line)
+            if cancel is not None and cancel.is_set():
+                _stop(proc)
+                raise VideoCancelled()
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get("backend") and event["backend"] != actual_backend:
+                actual_backend = str(event["backend"])
+                _notify_backend(backend_callback, actual_backend)
+            if "frame" in event and progress:
+                progress(int(event["frame"]), len(source), "upscale")
+        code = proc.wait()
+    finally:
+        if proc.poll() is None:
+            _stop(proc)
+    batch_log.write_text("".join(lines), encoding="utf-8")
+    if cancel is not None and cancel.is_set():
+        raise VideoCancelled()
+    if code == 2:
+        raise VideoCancelled()
+    if code != 0 or len(frame_paths(final_dir)) < len(source):
+        detail = "".join(lines)[-1200:].strip()
+        raise VideoError(f"Core ML 视频帧推理失败：{detail}")
     return InferenceOutcome(
-        str(final_dir), len(frame_paths(final_dir)), None, "Core ML",
-        note=f"Real-ESRGAN General x4v3 Core ML 推理，输出 {size[0]}×{size[1]}",
+        str(final_dir), len(frame_paths(final_dir)), None, actual_backend,
+        note=f"{model_title} {actual_backend} 推理，输出 {size[0]}×{size[1]}",
     )
+
+
+def can_stream_macos_upscale(model: dict) -> bool:
+    return sys.platform == "darwin" and video_catalog.macos_coreml_mode(model) is not None
+
+
+def run_macos_stream_upscale(source_video, output_video, info, model, params,
+                             gpu, start=0.0, duration=None, crf=12,
+                             preset="fast", include_audio=True, cancel=None,
+                             progress=None, log_dir=None,
+                             backend_callback=None):
+    """Zero-PNG unified-memory streaming pipeline on Apple Silicon:
+    FFmpeg (VideoToolbox decode -> raw rgb24) -> VEROEngine (Core ML ANE/GPU + Accelerate vImage)
+    -> FFmpeg (raw rgb24 -> VideoToolbox/libx264 encode + audio mux).
+    """
+    coreml_mode = video_catalog.macos_coreml_mode(model)
+    found = video_catalog.macos_helper_and_models()
+    if coreml_mode is None or found is None:
+        raise VideoError("未找到 Apple Silicon Core ML 视频流引擎。")
+    helper = found[0]
+    ffmpeg = _tool("ffmpeg")
+    source_video = Path(source_video)
+    output_video = Path(output_video)
+    output_video.parent.mkdir(parents=True, exist_ok=True)
+    log_dir = Path(log_dir) if log_dir else output_video.parent
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    full_video = duration is None and float(start) <= 1e-6
+    clip_duration = info.duration if duration is None else max(0.001, float(duration))
+    clip_start = 0.0 if full_video else max(0.0, min(float(start), max(0.0, info.duration - clip_duration)))
+    expected = max(1, info.frame_count if full_video and info.frame_count > 0 else round(clip_duration * info.fps))
+    audio_limit = (expected / info.fps) if full_video and info.fps > 0 else clip_duration
+    target_w, target_h = output_size(
+        info, params.get("resolution", "original"),
+        params.get("width"), params.get("height"),
+    )
+    strength = max(0.0, min(1.0, float(params.get("strength", 1.0))))
+    tile = {"最强": 384, "稳定": 256, "低显存": 64}.get(
+        params.get("performance"), 384
+    )
+
+    audio_args = []
+    if include_audio and info.audio_codec:
+        if not full_video:
+            audio_args.extend(["-ss", f"{clip_start:.6f}"])
+        audio_args.extend(["-t", f"{audio_limit:.6f}", "-i", str(source_video)])
+        if output_video.suffix.lower() == ".mp4" and info.audio_codec not in MP4_AUDIO_COPY:
+            audio_args.extend(["-c:a", "aac", "-b:a", "192k"])
+        else:
+            audio_args.extend(["-c:a", "copy"])
+        audio_args.extend(["-map", "1:a:0"])
+
+    def execute_stream(use_hw_media: bool):
+        if full_video:
+            dec_cmd = [
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+                *(["-hwaccel", "videotoolbox"] if use_hw_media else []),
+                "-i", str(source_video),
+                "-map", "0:v:0", "-an", "-sn", "-dn",
+                "-vf", f"scale={info.width}:{info.height}",
+                "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+            ]
+        else:
+            dec_cmd = [
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+                *(["-hwaccel", "videotoolbox"] if use_hw_media else []),
+                "-ss", f"{clip_start:.6f}", "-i", str(source_video),
+                "-t", f"{clip_duration:.6f}", "-map", "0:v:0", "-an", "-sn", "-dn",
+                "-vf", f"fps={info.fps:.9f},scale={info.width}:{info.height}",
+                "-fps_mode", "cfr",
+                "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+            ]
+        eng_cmd = [
+            str(helper), "--video-stream", coreml_mode,
+            str(info.width), str(info.height), str(target_w), str(target_h),
+            f"{strength:.6f}", "auto" if gpu else "cpu", str(tile),
+        ]
+        use_vt_enc = use_hw_media and target_w >= 128 and target_h >= 128
+        enc_cmd = [
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{target_w}x{target_h}",
+            "-framerate", f"{float(info.fps):.9f}", "-i", "pipe:0",
+            *audio_args,
+            "-map", "0:v:0",
+        ]
+        if use_vt_enc:
+            qv = "82" if int(crf) <= 12 else "76"
+            enc_cmd.extend([
+                "-c:v", "h264_videotoolbox", "-q:v", qv, "-profile:v", "high",
+                "-allow_sw", "1", "-pix_fmt", "yuv420p",
+                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-movflags", "+faststart",
+            ])
+        else:
+            enc_cmd.extend([
+                "-c:v", "libx264", "-preset", str(preset), "-crf", str(crf),
+                "-pix_fmt", "yuv420p",
+                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-movflags", "+faststart",
+            ])
+        if not audio_args:
+            enc_cmd.append("-an")
+        enc_cmd.append(str(output_video))
+
+        dec_log_path = log_dir / "stream-decode.log"
+        enc_log_path = log_dir / "stream-encode.log"
+        eng_log_path = log_dir / "stream-engine.log"
+
+        if progress:
+            progress(0, expected, "upscale")
+        actual_backend = "Core ML" if gpu else "CPU"
+        detail_backend = actual_backend
+        _notify_backend(backend_callback, actual_backend)
+
+        with dec_log_path.open("wb") as dec_log, enc_log_path.open("wb") as enc_log:
+            dec_proc = subprocess.Popen(
+                dec_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=dec_log,
+            )
+            assert dec_proc.stdout is not None
+            eng_proc = subprocess.Popen(
+                eng_cmd, stdin=dec_proc.stdout, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            dec_proc.stdout.close()
+            assert eng_proc.stdout is not None and eng_proc.stderr is not None
+            enc_proc = subprocess.Popen(
+                enc_cmd, stdin=eng_proc.stdout, stdout=enc_log,
+                stderr=subprocess.STDOUT,
+            )
+            eng_proc.stdout.close()
+
+            state = {
+                "frames": 0,
+                "backend": actual_backend,
+                "detail": detail_backend,
+                "error": None,
+                "cancelled": False,
+                "telemetry": {},
+                "lines": [],
+            }
+
+            def read_telemetry():
+                try:
+                    for raw in eng_proc.stderr:
+                        line = raw.decode("utf-8", errors="replace")
+                        state["lines"].append(line)
+                        try:
+                            ev = json.loads(line)
+                        except ValueError:
+                            continue
+                        if ev.get("cancelled"):
+                            state["cancelled"] = True
+                        if ev.get("error"):
+                            state["error"] = str(ev["error"])
+                        if ev.get("backend"):
+                            state["backend"] = str(ev["backend"])
+                            _notify_backend(backend_callback, state["backend"])
+                        if ev.get("detail"):
+                            state["detail"] = str(ev["detail"])
+                        if "frame" in ev:
+                            cur = int(ev["frame"])
+                            state["frames"] = max(state["frames"], cur)
+                            if progress:
+                                progress(min(cur, expected), expected, "upscale")
+                        if "done" in ev:
+                            state["frames"] = max(state["frames"], int(ev["done"]))
+                            state["telemetry"] = ev
+                except VideoCancelled:
+                    state["cancelled"] = True
+                finally:
+                    try:
+                        eng_proc.stderr.close()
+                    except OSError:
+                        pass
+
+            reader = threading.Thread(
+                target=read_telemetry, name="vero-stream-telemetry", daemon=True
+            )
+            reader.start()
+
+            try:
+                while (
+                    dec_proc.poll() is None
+                    or eng_proc.poll() is None
+                    or enc_proc.poll() is None
+                ):
+                    if cancel is not None and cancel.is_set():
+                        for p in (dec_proc, eng_proc, enc_proc):
+                            if p.poll() is None:
+                                _stop(p)
+                        raise VideoCancelled()
+                    time.sleep(0.03)
+                reader.join(timeout=3)
+            finally:
+                for p in (dec_proc, eng_proc, enc_proc):
+                    if p.poll() is None:
+                        _stop(p)
+                reader.join(timeout=1)
+
+        eng_log_path.write_text("".join(state["lines"]), encoding="utf-8")
+        if cancel is not None and cancel.is_set():
+            raise VideoCancelled()
+        if state["cancelled"] or eng_proc.returncode == 2:
+            raise VideoCancelled()
+        if dec_proc.returncode != 0 or eng_proc.returncode != 0 or enc_proc.returncode != 0:
+            err_parts = []
+            if state["error"]:
+                err_parts.append(state["error"])
+            for label, lp, rc in (
+                ("解码", dec_log_path, dec_proc.returncode),
+                ("推理", eng_log_path, eng_proc.returncode),
+                ("编码", enc_log_path, enc_proc.returncode),
+            ):
+                if rc != 0:
+                    tail = ""
+                    try:
+                        tail = lp.read_text(encoding="utf-8", errors="replace")[-600:].strip()
+                    except OSError:
+                        pass
+                    err_parts.append(f"{label}退出码 {rc}：{tail}")
+            err = VideoError("；".join(err_parts) or "流式视频超分失败。")
+            err.can_retry_sw = bool(
+                use_hw_media and state["frames"] <= 1 and eng_proc.returncode == 0
+            )
+            raise err
+        if state["frames"] <= 0:
+            raise VideoError("流式视频超分未输出任何视频帧。")
+        if progress:
+            progress(state["frames"], state["frames"], "encode")
+        note = (
+            f"{model['name']} {state['detail']} 零临时文件流式超分，"
+            f"输出 {target_w}×{target_h}"
+        )
+        return InferenceOutcome(
+            str(output_video), state["frames"], None, state["backend"],
+            note=note,
+        ), state["telemetry"]
+
+    hw_media = bool(gpu)
+    try:
+        outcome, _telemetry = execute_stream(hw_media)
+        return outcome
+    except VideoError as exc:
+        if not getattr(exc, "can_retry_sw", False) or (cancel is not None and cancel.is_set()):
+            raise
+        output_video.unlink(missing_ok=True)
+        outcome, _telemetry = execute_stream(False)
+        return outcome
 
 
 def run_upscale(source_dir, work_dir, info, model, params, gpu,

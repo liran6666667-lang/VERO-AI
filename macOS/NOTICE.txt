@@ -3,7 +3,7 @@ Copyright © 2026 吟年. Based on VERO, commit 38b8ded8570f65f68db21f5eee4aa6fb
 https://github.com/liran6666667-lang/VERO
 
 The following components retain their separate licenses, included here.
-• Real-ESRGAN x4plus, x2plus, anime 6B and general x4v3 (Xintao Wang)
+• Real-ESRGAN x4plus, x2plus, anime 6B, general x4v3 and animevideov3 (Xintao Wang)
   https://github.com/xinntao/Real-ESRGAN
 • DRUNet color (Kai Zhang)
   https://github.com/cszn/KAIR
@@ -28,11 +28,17 @@ GFPGAN and SCRFD weights are not included. Imported weights remain subject
 to their respective terms.
 
 VERO 1.0 uses the original Qt interface and these dynamically linked components.
-• Qt, PySide6 Essentials and Shiboken 6.8.3, The Qt Company Ltd and contributors.
+• Qt, PySide6 Essentials, PySide6 Addons (QtMultimedia) and Shiboken 6.8.3, The Qt Company Ltd and contributors.
   LGPL 3.0. Source packages and rebuild instructions for the libraries are available at
   https://download.qt.io/archive/qt/6.8/6.8.3/submodules/
   https://download.qt.io/official_releases/QtForPython/pyside6/
   Libraries are under Contents/Frameworks and can be replaced and the app re-signed.
 • CPython 3.12, PSF license
+• NumPy, BSD-3-Clause license (see NumPy.txt)
 • Pillow and pillow-heif, see Pillow.txt, Pillow-HEIF.txt and HEIF-dependencies.txt.
 • PyInstaller, see PyInstaller.txt including the bootloader exception.
+• RIFE ncnn Vulkan (20221029), Real-CUGAN ncnn Vulkan (20220728) and Real-ESRGAN ncnn Vulkan (20220424)
+  native arm64 Metal/MoltenVK executables; see RIFE-ncnn-vulkan.txt, Real-CUGAN-ncnn-vulkan.txt
+  and Real-ESRGAN-ncnn-vulkan.txt.
+• FFmpeg 8.0.1, x264 and x265 (separate native arm64 executables under Contents/MacOS/ffmpeg and ffprobe,
+  invoked via process IPC without modification); see FFmpeg-GPLv3.txt, x264.txt, x265.txt and FFMPEG_SOURCE.md.
